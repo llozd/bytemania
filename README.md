@@ -17,6 +17,7 @@ plays.
 - loop and ping-pong over any part of a formula
 - four voice modes: mono, a detuned stereo pair, 4-voice poly, and a different formula on each side
 - a scope and a raster view of the sound
+- ADSR controls for the amp envelope
 - USB-MIDI notes, pitch bend, and 12 CC mappings with learn
 
 ## Contents
@@ -69,7 +70,9 @@ From the top:
 | OCT- / OCT+ | octave, -2 to +2 |
 | SELECT | glide, 0 (off) to 10 |
 | PRESETS | the patch: the 30 built-ins, then your saved slots |
+| ALGORITHM | keytrack mode: pick a bytebeat variable (`a` through `h`) and it will be scaled according to the current note |
 | SEL | switch the keys between playing and picking a patch. In pick mode, keys 1-27 pick built-ins 01-27 |
+| ENV | change the ADSR amp envelope. The four knobs are A, D, S and R respectively |
 | LFO | tap: the next voice mode. Hold: the knobs set detune, offset and width (see [Voice modes](#voice-modes)) |
 | PLAY | in MULTI: switch between the left and right side |
 | MASTER | volume |
@@ -80,6 +83,8 @@ another is held) keeps `t` running and glides to the new pitch.
 
 The octave, glide, view, key mode, CC mappings and patch are saved and come back after a power-off. Saving waits until
 nothing is playing, since writing to flash briefly stops the sound.
+
+Keytrack mode (enabled with "algorithm" knob) will attempt to scale the selected bytebeat variable to keep pitch constant when you play different notes. The effect will be less obvious with more complex bytebeat expressions. Try it and see.
 
 ## Views
 
@@ -233,7 +238,7 @@ What the keys type:
 | | White keys | Black keys |
 | --- | --- | --- |
 | normal | `t a b c d e f g h ( ) + - * & \|` | `0`-`9` `^` |
-| FX held | `/ % ~ ! < > ? : << >> <= >= == != && \|\|` | `0x` `A`-`F` and a space |
+| FX held | `/ % ~ ! < > ? : << >> <= >= == != && \|\|` | `0x` `A`-`F` space `=` |
 
 An edit that isn't saved shows a `*` after the name on the main screen, and keeps playing until you pick another
 patch. Built-ins can't be overwritten: saving an edited one saves it to a user slot.

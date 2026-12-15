@@ -17,6 +17,7 @@
  *   ENV        change amp envelope ADSR
  *   PLAY       MULTI: which side the screen shows and the knobs and PRESETS change (lit: the right)
  *   SELECT     the glide
+ *   ALGO       keytrack mode
  *   OCT- OCT+  the octave
  *   MASTER     the volume (platform.c)
  *   USB-MIDI   notes in play, with their velocity; pitch bend +-2 semitones
@@ -47,11 +48,14 @@
 #include "randbeat.c"
 #include "formulas.h"
 
+#define KEYTRACK_MAX 8
+
 /* ---- the parameters: one table that the knobs, MIDI, the CC mappings and the patches all write */
 enum { P_A, P_B, P_C, P_D, P_E, P_F, P_G, P_H, P_GLIDE, P_VOL, P_LOOP, P_LSTART, P_LFINE, P_LLEN, P_DETUNE, P_OFFSET,
        P_RA, P_RB, P_RC, P_RD, P_RE, P_RF, P_RG, P_RH,   /* MULTI: the right side's a..h */
        P_WIDTH,                                /* DUAL, MULTI: 100 the sides apart, 0 both in both channels */
        P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE,
+       P_KEYTRACK,                             /* The algorithm knob: 0 off, 1-8 variables a-h */
        P_N };                                  /* (the CC mappings keep these numbers: new ones go at the end) */
 enum { LOOP_OFF, LOOP_ON, LOOP_PING };
 static const struct { int32_t min, max; } PARAM[P_N] = {
@@ -61,12 +65,33 @@ static const struct { int32_t min, max; } PARAM[P_N] = {
     {0, 255}, {0, 255}, {0, 255}, {0, 255}, {0, 255}, {0, 255}, {0, 255}, {0, 255},
     {0, 100},
     {0, 255}, {0, 255}, {0, 255}, {0, 255},
+    {0, KEYTRACK_MAX},
 };
 static volatile int32_t param[P_N];
 
 static void param_set(uint32_t id, int32_t v)
 {
     param[id] = v < PARAM[id].min ? PARAM[id].min : v > PARAM[id].max ? PARAM[id].max : v;
+}
+
+static const uint16_t KEYTRACK_MULT[12] = {
+    256, 271, 287, 304, 323, 342, 362, 384, 406, 431, 456, 483
+};
+
+static int32_t keytrack_var(int32_t v, int32_t note, uint8_t mode)
+{
+    note -= 60;
+
+    int32_t octaves = note / 12;
+    int32_t semitone = note % 12;
+    if (semitone < 0) {
+        semitone += 12;
+        octaves -= 1;
+    }
+
+    uint32_t sv = (v * 256) / KEYTRACK_MULT[semitone];
+    sv = octaves < 0 ? (sv << -octaves) : (sv >> octaves);
+    return (sv & 255) - v;
 }
 
 /* ---- the programs: for each side (the left, and MULTI's right) three, so the main loop always has one the
@@ -126,7 +151,7 @@ static void app_audio(int32_t *out, uint32_t n)
     /* pos: steps since the note began; t: where the loop puts it */
 
     const bb_prog_t *side_p[2] = {prog_live[0], prog_live[1]};
-    int32_t var[2][BB_VARS], vol = param[P_VOL];
+    int32_t var[NV][2][BB_VARS], vol = param[P_VOL];
     uint32_t mode = vmode, lanes = mode == MODE_POLY ? NV : mode == MODE_MONO ? 1u : 2u, k, i, t0 = fm1_ticks();
     uint32_t bm_r = (uint32_t)((uint64_t)bend_mul * (65536u + 38u * (uint32_t)param[P_DETUNE]) >> 16);   /* + 1 cent:
                                                                                    x 1.000578 (~ 38 / 65536) */
@@ -138,7 +163,13 @@ static void app_audio(int32_t *out, uint32_t n)
     uint32_t llen = 16u << param[P_LLEN];
     prog_used[0] = side_p[0];
     prog_used[1] = side_p[1];
-    for (i = 0; i < BB_VARS; i++) { var[0][i] = param[P_A + i]; var[1][i] = param[P_RA + i]; }
+    for (i = 0; i < BB_VARS; i++) {
+        for (k = 0; k < lanes; k++) {
+            var[k][0][i] = param[P_A + i];
+            var[k][1][i] = param[P_RA + i];
+        }
+    }
+    uint8_t keytrack = param[P_KEYTRACK];
     for (k = 0; k < lanes; k++) {
         uint32_t src = mode == MODE_POLY ? k : 0u, target = voice[src].inc, pos, t, frac, inc, step;
         uint32_t mul = mode == MODE_DUAL && k ? bm_r : bm;
@@ -159,6 +190,10 @@ static void app_audio(int32_t *out, uint32_t n)
         }
         pos = ln[k].pos; t = ln[k].t; frac = ln[k].frac; inc = ln[k].inc; amp = ln[k].amp; s = ln[k].s;
         if (!amp && !g) continue;               /* silent: costs nothing */
+        if (keytrack) {
+            uint32_t idx = keytrack - 1;
+            var[k][side][idx] += keytrack_var(var[k][side][idx], voice[src].note, keytrack);
+        }
         step = (uint32_t)((uint64_t)inc * mul >> 16);
         for (i = 0; i < n; i++) {
             int32_t v;
@@ -310,7 +345,7 @@ typedef struct {
     char name[12], text[TEXT_MAX + 2u];         /* both 0-terminated */
     uint8_t var[BB_VARS], loop, lstart, lfine, llen, glide, used, mode, detune, offset;
     char r_name[12], r_text[TEXT_MAX + 2u];     /* MULTI: the right side */
-    uint8_t r_var[BB_VARS], width, attack, decay, sustain, release, pad[2];      /* (width + 1: 0, from v1.0, reads as 50) */
+    uint8_t r_var[BB_VARS], width, attack, decay, sustain, release, keytrack, pad;      /* (width + 1: 0, from v1.0, reads as 50) */
 } slot_t;
 typedef char slot_size_is_240[sizeof(slot_t) == 240u ? 1 : -1];   /* (16 to a sector; the format on flash) */
 static slot_t lib[SLOTS] __attribute__((section(".pool")));
@@ -373,6 +408,7 @@ static void lib_init(void)
         s->name[sizeof s->name - 1u] = s->text[TEXT_MAX] = s->r_name[sizeof s->r_name - 1u] = s->r_text[TEXT_MAX] = 0;
         if (s->used != 1u || bb_compile(s->text, &check, 0)) memset(s, 0, sizeof *s);
         if (s->mode >= MODES) s->mode = MODE_MONO;
+        if (s->keytrack > KEYTRACK_MAX) s->keytrack = 0;
         if (s->attack == 0 && s->decay == 0 && s->sustain == 0 && s->release == 0) {
             s->attack = DEFAULT_ATTACK;
             s->decay = DEFAULT_DECAY;
@@ -430,6 +466,7 @@ static void patch_pick(uint32_t p)
         param_set(P_DECAY, DEFAULT_DECAY);
         param_set(P_SUSTAIN, DEFAULT_SUSTAIN);
         param_set(P_RELEASE, DEFAULT_RELEASE);
+        param_set(P_KEYTRACK, 0);
         if (vmode != MODE_MONO) mode_set(MODE_MONO);
     } else {
         const slot_t *s = &lib[p - USER];
@@ -439,6 +476,7 @@ static void patch_pick(uint32_t p)
         param_set(P_LLEN, s->llen); param_set(P_GLIDE, s->glide);
         param_set(P_DETUNE, s->detune); param_set(P_OFFSET, s->offset); param_set(P_WIDTH, s->width ? s->width - 1 : 50);
         param_set(P_ATTACK, s->attack); param_set(P_DECAY, s->decay); param_set(P_SUSTAIN, s->sustain); param_set(P_RELEASE, s->release);
+        param_set(P_KEYTRACK, s->keytrack);
         if (vmode != s->mode) mode_set(s->mode);
         if (s->mode == MODE_MULTI && s->r_text[0]) { right_set(s->r_name, s->r_text, s->r_var, 0); r_cur = p; }
     }
@@ -477,6 +515,7 @@ static void patch_blank(void)                   /* INIT: t alone, the variables 
     param_set(P_DECAY, DEFAULT_DECAY);
     param_set(P_SUSTAIN, DEFAULT_SUSTAIN);
     param_set(P_RELEASE, DEFAULT_RELEASE);
+    param_set(P_KEYTRACK, 0);
     if (vmode != MODE_MONO) mode_set(MODE_MONO);
     formula_load(work, 0);
     cur = BLANK;
@@ -512,6 +551,7 @@ static void patch_save(uint32_t k, const char *name)   /* what plays now, into s
     s->decay = (uint8_t)param[P_DECAY];
     s->sustain = (uint8_t)param[P_SUSTAIN];
     s->release = (uint8_t)param[P_RELEASE];
+    s->keytrack = (uint8_t)param[P_KEYTRACK];
     if (vmode == MODE_MULTI) {
         copy_str(s->r_name, r_name, sizeof s->r_name - 1u);
         copy_str(s->r_text, r_text, TEXT_MAX);
@@ -807,7 +847,7 @@ static void draw_view(uint32_t view, int fresh) /* fresh: the formula or a varia
 
 static const char *const MODE_NAME[MODES] = {"MONO", "DUAL", "POLY", "MULTI"};
 
-static void draw_status(uint32_t note, int32_t oct, uint32_t glide, uint32_t load, int pick, uint32_t mode)
+static void draw_status(uint32_t note, int32_t oct, uint32_t glide, uint32_t keytrack, uint32_t load, int pick, uint32_t mode)
 {
     static const char *const NAME[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     char s[40];
@@ -823,7 +863,17 @@ static void draw_status(uint32_t note, int32_t oct, uint32_t glide, uint32_t loa
     if (side) i = put(s, i, " R");
     s[i] = 0;
     text_box(0, 204, 240, &FONT_S, s, C_SOFT, 1);
-    i = put(s, 0, pick ? "KEYS PICK  DSP " : "KEYS PLAY  DSP ");
+    i = put(s, 0, pick ? "KEYS PICK " : "KEYS PLAY ");
+    if (keytrack && !pick) {
+        int32_t track = keytrack_var(param[(side ? P_RA : P_A) + keytrack - 1], note, keytrack);
+        s[i++] = '[';
+        if (side) s[i++] = 'R';
+        s[i++] = 'A' + keytrack - 1;
+        s[i++] = track < 0 ? '-' : '+';
+        i = put_num(s, i, (uint32_t)(track < 0 ? -track : track));
+        s[i++] = ']';
+    }
+    i = put(s, i, " DSP ");
     i = put_num(s, i, load);
     s[i++] = '%';
     s[i] = 0;
@@ -847,7 +897,7 @@ static int32_t knob(uint32_t enc)               /* detents, 8x when turned fast 
 typedef struct { uint8_t cc, target; int16_t min, max; } ccmap_t;
 static const char *const PNAME[] = {"A", "B", "C", "D", "E", "F", "G", "H", "GLIDE", "VOL", "LOOP", "START", "FINE", "LEN",
                                     "DETUN", "OFFS", "RA", "RB", "RC", "RD", "RE", "RF", "RG", "RH", "WIDTH",
-                                    "A", "D", "S", "R"};
+                                    "A", "D", "S", "R", "KEYTR"};
 typedef char pname_has_every_param[sizeof PNAME / sizeof PNAME[0] == P_N ? 1 : -1];   /* (a CC screen row each) */
 
 static void cc_in(const ccmap_t *map, uint32_t cc, uint32_t val)
@@ -1068,7 +1118,7 @@ static const legend_t ENV_HELP[2] = {{"ENV", "back"}, {"HOME", "back"}};
 
 /* ---- the settings: what survives a power-off */
 typedef struct {
-    uint8_t magic, patch, glide, pick, view, attack, decay, sustain, release;
+    uint8_t magic, patch, glide, pick, view, attack, decay, sustain, release, keytrack;
     int8_t oct;
     ccmap_t map[NMAP]; } settings_t;
 
@@ -1101,6 +1151,7 @@ static void settings_check(settings_t *s)       /* what a power-off or another v
     }
     if (!patch_ok(s->patch)) s->patch = FIRST_PATCH;
     if (s->glide > 10u) s->glide = 0;
+    if (s->keytrack > KEYTRACK_MAX) s->keytrack = 0;
     if (s->oct < -2 || s->oct > 2) s->oct = 0;
     s->pick = !!s->pick;
     if (s->view >= VIEWS) s->view = VIEW_RASTER;
@@ -1144,6 +1195,7 @@ static void pick(uint32_t p)
     patch_pick(p);
     set.patch = (uint8_t)p;
     set.glide = (uint8_t)param[P_GLIDE];
+    set.keytrack = (uint8_t)param[P_KEYTRACK];
     changed();
 }
 
@@ -1189,6 +1241,11 @@ static void main_input(uint32_t b, uint32_t rel)
     if ((n = fm1_enc_take(ENC_SELECT))) {
         param_set(P_GLIDE, param[P_GLIDE] + n);
         set.glide = (uint8_t)param[P_GLIDE];
+        changed();
+    }
+    if ((n = fm1_enc_take(ENC_ALGORITHM))) {
+        param_set(P_KEYTRACK, param[P_KEYTRACK] + n);
+        set.keytrack = (uint8_t)param[P_KEYTRACK];
         changed();
     }
 }
@@ -1452,8 +1509,8 @@ static void app_main(void)
             }
         } else {
             for (k = 0; k < 4u; k++) v[k] = knob_param(bank, k) == P_N ? -2 : param[knob_param(bank, k)];
-            st_now = (uint32_t)(set.oct + 2) + 5u * (uint32_t)param[P_GLIDE] + 55u * set.pick + 110u * load
-                   + 11110u * vmode + 44440u * side;
+            st_now = ((uint32_t)(set.oct + 2) + 5u * (uint32_t)param[P_GLIDE] + 55u * set.pick + 110u * load
+                      + 11110u * vmode + 44440u * side + 88880u * (uint32_t)param[P_KEYTRACK]);
             if (patch_seq != p_drawn) { p_drawn = patch_seq; draw_patch(); view_fresh = 1; view_t = ~0u; }
             if (v[0] != v_drawn[0] || v[1] != v_drawn[1] || v[2] != v_drawn[2] || v[3] != v_drawn[3] || bank != bank_drawn) {
                 for (k = 0; k < 4u; k++) v_drawn[k] = v[k];
@@ -1469,7 +1526,7 @@ static void app_main(void)
             }
             if (cur_note != note_drawn || st_now != status_drawn) {
                 note_drawn = cur_note; status_drawn = st_now;
-                draw_status(cur_note, set.oct, (uint32_t)param[P_GLIDE], load, set.pick, vmode);
+                draw_status(cur_note, set.oct, (uint32_t)param[P_GLIDE], (uint32_t)param[P_KEYTRACK], load, set.pick, vmode);
             }
         }
 
